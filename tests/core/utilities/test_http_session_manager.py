@@ -3,6 +3,8 @@ import asyncio
 from concurrent.futures import (
     ThreadPoolExecutor,
 )
+import gzip
+import io
 import json
 import threading
 import time
@@ -15,12 +17,22 @@ from eth_typing import (
     URI,
 )
 from requests import (
+    Response,
     Session,
     adapters,
 )
 from requests.adapters import (
     DEFAULT_POOLSIZE,
     HTTPAdapter,
+)
+from requests.exceptions import (
+    ChunkedEncodingError,
+)
+from urllib3.exceptions import (
+    ProtocolError,
+)
+from urllib3.response import (
+    HTTPResponse,
 )
 
 from web3._utils.caching import (
@@ -197,6 +209,72 @@ def test_session_manager_make_post_request_streaming_reads_chunks(
     # ``iter_content()`` defaults to 1-byte chunks, so a chunk size must be passed
     (chunk_size,) = response.iter_content.call_args.kwargs.values()
     assert chunk_size > 1
+
+
+@pytest.mark.skipif(not hasattr(HTTPResponse, "read1"), reason="requires urllib3 read1")
+def test_stream_timeout_checked_between_partial_reads():
+    class PartialBody(io.BytesIO):
+        def read1(self, size):
+            return self.read(min(size, 4))
+
+    # One read can return just the first part of a larger fixed-length body.
+    body = PartialBody(b"abcdefgh")
+    response = Response()
+    response.raw = HTTPResponse(
+        body=body, headers={"Content-Length": "8"}, preload_content=False
+    )
+    with pytest.raises(TimeExhausted):
+        HTTPSessionManager._handle_streaming_response(response, start=0, timeout=1)
+    assert response.raw.tell() == 4
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_stream_without_read1_uses_one_byte_reads(mocker, expired):
+    class LegacyHTTPResponse(HTTPResponse):
+        def __getattribute__(self, name):
+            if name == "read1":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    response = Response()
+    response.raw = LegacyHTTPResponse(
+        body=io.BytesIO(b"abcd"),
+        headers={"Content-Length": "4"},
+        preload_content=False,
+    )
+    clock = mocker.patch("web3._utils.http_session_manager.time")
+    clock.time.return_value = 2 if expired else 0
+    if expired:
+        with pytest.raises(TimeExhausted):
+            HTTPSessionManager._handle_streaming_response(response, start=0, timeout=1)
+        assert response.raw.tell() == 1
+    else:
+        result = HTTPSessionManager._handle_streaming_response(
+            response, start=0, timeout=1
+        )
+        assert result == b"abcd"
+        assert clock.time.call_count == 4
+
+
+def test_stream_decodes_compressed_response():
+    body = b"hello" * 5_000
+    response = Response()
+    response.raw = HTTPResponse(
+        body=io.BytesIO(gzip.compress(body)),
+        headers={"Content-Encoding": "gzip"},
+        preload_content=False,
+    )
+    result = HTTPSessionManager._handle_streaming_response(response, time.time(), 30)
+    assert result == body
+
+
+@pytest.mark.skipif(not hasattr(HTTPResponse, "read1"), reason="requires urllib3 read1")
+def test_stream_preserves_requests_protocol_errors(mocker):
+    response = Response()
+    response.raw = HTTPResponse(body=io.BytesIO(b"data"), preload_content=False)
+    mocker.patch.object(response.raw, "read1", side_effect=ProtocolError("broken"))
+    with pytest.raises(ChunkedEncodingError, match="broken"):
+        HTTPSessionManager._handle_streaming_response(response, time.time(), 30)
 
 
 def test_session_manager_make_post_request_times_out_while_streaming(

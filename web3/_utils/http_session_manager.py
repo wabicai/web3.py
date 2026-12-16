@@ -1,4 +1,7 @@
 import asyncio
+from collections.abc import (
+    Iterator,
+)
 from concurrent.futures import (
     ThreadPoolExecutor,
 )
@@ -20,6 +23,12 @@ from eth_typing import (
     URI,
 )
 import requests
+from urllib3 import (
+    exceptions as urllib3_errors,
+)
+from urllib3.response import (
+    HTTPResponse,
+)
 
 from web3._utils.async_caching import (
     async_lock,
@@ -38,6 +47,36 @@ from web3.utils.caching import (
 )
 
 STREAMING_CHUNK_SIZE = 8192
+
+
+def _iter_response_chunks(response: requests.Response) -> Iterator[bytes]:
+    raw = getattr(response, "raw", None)
+    if (
+        not isinstance(raw, HTTPResponse)
+        or raw.chunked
+        or getattr(response, "_content_consumed", False)
+    ):
+        yield from response.iter_content(chunk_size=STREAMING_CHUNK_SIZE)
+        return
+
+    # For a non-chunked body, iter_content can wait for a full buffer even
+    # while data keeps arriving. Let the caller check the deadline between reads.
+    if not hasattr(raw, "read1"):
+        yield from response.iter_content(chunk_size=1)
+        return
+
+    try:
+        while data := raw.read1(STREAMING_CHUNK_SIZE, decode_content=True):
+            yield data
+    # Preserve the exception types exposed by requests.Response.iter_content.
+    except urllib3_errors.ProtocolError as exc:
+        raise requests.exceptions.ChunkedEncodingError(exc) from exc
+    except urllib3_errors.DecodeError as exc:
+        raise requests.exceptions.ContentDecodingError(exc) from exc
+    except urllib3_errors.ReadTimeoutError as exc:
+        raise requests.exceptions.ConnectionError(exc) from exc
+    except urllib3_errors.SSLError as exc:
+        raise requests.exceptions.SSLError(exc) from exc
 
 
 class HTTPSessionManager:
@@ -160,10 +199,8 @@ class HTTPSessionManager:
     def _handle_streaming_response(
         response: requests.Response, start: float, timeout: float
     ) -> bytes:
-        # ``iter_content()`` defaults to 1-byte chunks; read larger chunks into a
-        # ``bytearray`` so large responses are not concatenated byte by byte.
         response_body = bytearray()
-        for data in response.iter_content(chunk_size=STREAMING_CHUNK_SIZE):
+        for data in _iter_response_chunks(response):
             response_body += data
             # Manually manage timeout so streaming responses time out
             # rather than resetting the timeout each time a response comes back
